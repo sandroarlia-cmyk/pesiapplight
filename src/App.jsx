@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useMemo } from "react";
 import { Dumbbell, Plus, Trash2, Search, X, ChevronRight, ChevronLeft, Save } from "lucide-react";
 import { ResponsiveContainer, LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip } from "recharts";
-import { loadGymData, saveWorkoutDoc, deleteWorkoutDoc, saveConfigDoc, loadPlanBlocks, savePlanBlock, deletePlanBlock } from "./firebaseClient";
+import { loadGymData, saveWorkoutDoc, deleteWorkoutDoc, saveConfigDoc, loadPlanBlocks, savePlanBlock, deletePlanBlock, loadAnthroEntries, saveAnthroEntry, deleteAnthroEntry, loadAnthroProfile, saveAnthroProfile } from "./firebaseClient";
 
 // ---------- Dati di base (identici all'app principale) ----------
 
@@ -10,7 +10,7 @@ const DAYS = ["Lunedì", "Martedì", "Mercoledì", "Giovedì", "Venerdì", "Saba
 const MONTHS_IT = ["Gennaio", "Febbraio", "Marzo", "Aprile", "Maggio", "Giugno", "Luglio", "Agosto", "Settembre", "Ottobre", "Novembre", "Dicembre"];
 const RECUPERO_OPTIONS = ["30 sec", "1 min", "1,5 min", "2 min", "2,5 min", "3 min"];
 
-const TAB_ORDER = ["muscoli", "scheda", "settimana", "serie", "forza"];
+const TAB_ORDER = ["muscoli", "scheda", "settimana", "serie", "forza", "peso"];
 const SWIPE_SKIP_SELECTOR = "input, select, textarea, .settimana-popup-overlay";
 
 // Cerca l'elemento scorrevole in orizzontale più vicino al punto toccato.
@@ -1095,6 +1095,404 @@ function AnalisiForzaTab({ workouts, exercises }) {
   );
 }
 
+// ---------- Peso, Calorie e BMI: cartella antropometrica personale ----------
+// Ogni rilevazione è un documento a sé (app_config/anthro_<id>) e non viene mai
+// sovrascritta. Ogni rilevazione conserva i valori usati per BMI e calorie.
+
+const ANTHRO_ACT = [
+  { k: "sed", f: 1.2, n: "Sedentario" },
+  { k: "lei", f: 1.375, n: "Leggermente attivo" },
+  { k: "mod", f: 1.55, n: "Moderatamente attivo" },
+  { k: "mol", f: 1.725, n: "Molto attivo" },
+  { k: "est", f: 1.9, n: "Estremamente attivo" },
+];
+const ANTHRO_MEAS = [
+  { k: "ad", n: "Addome" },
+  { k: "br", n: "Braccio" },
+  { k: "co", n: "Coscia" },
+  { k: "po", n: "Polpaccio" },
+  { k: "sp", n: "Spalle" },
+];
+const BMI_CATS = [
+  { min: 0, max: 18.5, n: "Sottopeso", c: "#378ADD", r: "< 18,5" },
+  { min: 18.5, max: 25, n: "Normopeso", c: "#639922", r: "18,5 – 24,9" },
+  { min: 25, max: 30, n: "Sovrappeso", c: "#EF9F27", r: "25,0 – 29,9" },
+  { min: 30, max: 35, n: "Obesità di classe I", c: "#D85A30", r: "30,0 – 34,9" },
+  { min: 35, max: 40, n: "Obesità di classe II", c: "#E24B4A", r: "35,0 – 39,9" },
+  { min: 40, max: 999, n: "Obesità di classe III (grave)", c: "#A32D2D", r: "≥ 40" },
+];
+function bmiCat(b) { return BMI_CATS.find((c) => b >= c.min && b < c.max) || BMI_CATS[5]; }
+function fmtN(n, d = 1) { return Number(n).toLocaleString("it-IT", { minimumFractionDigits: d, maximumFractionDigits: d }); }
+function parseNum(s) {
+  const t = String(s == null ? "" : s).trim().replace(",", ".");
+  if (t === "") return null;
+  const n = Number(t);
+  return isFinite(n) ? n : NaN;
+}
+function daysBetween(a, b) { return Math.round((new Date(b + "T00:00:00") - new Date(a + "T00:00:00")) / 864e5); }
+function dmShort(iso) { return iso.slice(8, 10) + "/" + iso.slice(5, 7); }
+// ultimo valore (per data) preso da una lista ordinata per data crescente
+function lastBy(list, get, upTo) {
+  let out = null;
+  for (const e of list) {
+    if (upTo && e.date > upTo) break;
+    const v = get(e);
+    if (v != null) out = { v, d: e.date };
+  }
+  return out;
+}
+const ANTHRO_METRICS = [
+  { k: "peso", n: "Peso", u: "kg", dec: 1, get: (e) => e.peso },
+  { k: "bmi", n: "BMI", u: "", dec: 2, get: (e) => e.bmi },
+  { k: "ad", n: "Addome", u: "cm", dec: 1, get: (e) => (e.m ? e.m.ad : null) },
+  { k: "br", n: "Braccio", u: "cm", dec: 1, get: (e) => (e.m ? e.m.br : null) },
+  { k: "co", n: "Coscia", u: "cm", dec: 1, get: (e) => (e.m ? e.m.co : null) },
+  { k: "po", n: "Polpaccio", u: "cm", dec: 1, get: (e) => (e.m ? e.m.po : null) },
+  { k: "sp", n: "Spalle", u: "cm", dec: 1, get: (e) => (e.m ? e.m.sp : null) },
+  { k: "kc", n: "Calorie", u: "kcal", dec: 0, get: (e) => (e.calc ? e.calc.tdee : null) },
+];
+
+function AntropometriaTab() {
+  const [status, setStatus] = useState("loading");
+  const [entries, setEntries] = useState([]);
+  const [profile, setProfile] = useState(null);
+  const [profForm, setProfForm] = useState({ sex: "Uomo", eta: "", h: "" });
+  const [editProf, setEditProf] = useState(false);
+  const [profMsg, setProfMsg] = useState("");
+  const [showForm, setShowForm] = useState(false);
+  const [form, setForm] = useState({ date: todayISO(), peso: "", ad: "", br: "", co: "", po: "", sp: "", act: "mod" });
+  const [msg, setMsg] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [metric, setMetric] = useState("peso");
+  const [cmpA, setCmpA] = useState("");
+  const [cmpB, setCmpB] = useState("");
+  const histRef = React.useRef(null);
+
+  async function load() {
+    setStatus("loading");
+    const [list, prof] = await Promise.all([loadAnthroEntries(), loadAnthroProfile()]);
+    if (list === null || prof === null) { setStatus("error"); return; }
+    list.sort((a, b) => (a.date === b.date ? (a.ts || 0) - (b.ts || 0) : a.date < b.date ? -1 : 1));
+    setEntries(list);
+    if (prof && prof.h) {
+      setProfile(prof);
+      setProfForm({ sex: prof.sex, eta: String(prof.eta), h: String(prof.h) });
+      const lastAct = [...list].reverse().find((e) => e.actK);
+      if (lastAct) setForm((f) => ({ ...f, act: lastAct.actK }));
+    } else {
+      setEditProf(true);
+    }
+    setStatus("ok");
+  }
+  useEffect(() => { load(); }, []);
+
+  const list = entries;
+  const today = todayISO();
+  const bmiList = list.filter((e) => e.bmi != null);
+  const calcList = list.filter((e) => e.calc);
+  const lastPeso = lastBy(list, (e) => e.peso);
+  const curBmi = bmiList.length ? bmiList[bmiList.length - 1] : null;
+  const firstBmi = bmiList.length ? bmiList[0] : null;
+  const prevBmi = bmiList.length > 1 ? bmiList[bmiList.length - 2] : null;
+  const curCalc = calcList.length ? calcList[calcList.length - 1] : null;
+
+  async function saveProfile() {
+    const eta = parseNum(profForm.eta), h = parseNum(profForm.h);
+    if (!eta || Number.isNaN(eta) || eta < 10 || eta > 100) { setProfMsg("Età non valida."); return; }
+    if (!h || Number.isNaN(h) || h < 100 || h > 250) { setProfMsg("Altezza non valida (in cm)."); return; }
+    const p = { sex: profForm.sex, eta: Math.round(eta), h, updatedAt: Date.now() };
+    const ok = await saveAnthroProfile(p);
+    if (!ok) { setProfMsg("Salvataggio non riuscito. Riprova."); return; }
+    setProfile(p); setEditProf(false); setProfMsg("");
+  }
+
+  async function saveEntry() {
+    setMsg("");
+    if (!profile) { setMsg("Prima salva i dati personali (sesso, età, altezza)."); return; }
+    const peso = parseNum(form.peso);
+    if (Number.isNaN(peso) || (peso != null && (peso < 20 || peso > 400))) { setMsg("Peso non valido."); return; }
+    const m = {};
+    let any = peso != null;
+    for (const c of ANTHRO_MEAS) {
+      const v = parseNum(form[c.k]);
+      if (Number.isNaN(v) || (v != null && (v < 5 || v > 300))) { setMsg(c.n + " non valido."); return; }
+      if (v != null) { m[c.k] = v; any = true; }
+    }
+    if (!any) { setMsg("Inserisci almeno il peso o una misura."); return; }
+    const act = ANTHRO_ACT.find((a) => a.k === form.act) || ANTHRO_ACT[2];
+    const pu = peso != null ? { v: peso, d: form.date } : lastBy(list, (e) => e.peso, form.date);
+    const e = { id: uid(), date: form.date, ts: Date.now(), peso, m, sex: profile.sex, eta: profile.eta, h: profile.h, actK: act.k, actF: act.f, actN: act.n, bmi: null, calc: null };
+    if (pu) {
+      const bmr = 10 * pu.v + 6.25 * profile.h - 5 * profile.eta + (profile.sex === "Donna" ? -161 : 5);
+      e.calc = { peso: pu.v, pesoDate: pu.d, eta: profile.eta, h: profile.h, sex: profile.sex, k: act.f, actN: act.n, bmr: Math.round(bmr * 10) / 10, tdee: Math.round(bmr * act.f) };
+      if (peso != null) e.bmi = Math.round((peso / Math.pow(profile.h / 100, 2)) * 100) / 100;
+    }
+    setSaving(true);
+    const ok = await saveAnthroEntry(e);
+    setSaving(false);
+    if (!ok) { setMsg("Salvataggio non riuscito. I dati sono ancora nel modulo: riprova."); return; }
+    setEntries((prev) => [...prev, e].sort((a, b) => (a.date === b.date ? (a.ts || 0) - (b.ts || 0) : a.date < b.date ? -1 : 1)));
+    setForm((f) => ({ ...f, peso: "", ad: "", br: "", co: "", po: "", sp: "" }));
+    setShowForm(false);
+    setMsg("Rilevazione salvata.");
+  }
+
+  async function removeEntry(id) {
+    const ok = await deleteAnthroEntry(id);
+    if (!ok) { setMsg("Cancellazione non riuscita."); return; }
+    setEntries((prev) => prev.filter((e) => e.id !== id));
+  }
+
+  if (status === "loading") return <div className="card"><p className="muted">Caricamento…</p></div>;
+  if (status === "error") {
+    return (
+      <div className="card">
+        <p className="muted">Non riesco a leggere i dati. Controlla la connessione: per sicurezza non salvo nulla finché la lettura non riesce.</p>
+        <button className="btn btn-primary" style={{ marginTop: 10 }} onClick={load}>Riprova</button>
+      </div>
+    );
+  }
+
+  function freshness(d) {
+    const age = daysBetween(d, today);
+    if (age <= 0) return { t: "Misurato oggi", c: "s-ok" };
+    return { t: "Ultima misura " + dmShort(d) + " · " + age + " gg fa", c: age <= 35 ? "s-ok" : age <= 70 ? "s-warn" : "s-old" };
+  }
+  const pos = (x) => Math.max(1, Math.min(99, ((x - 15) / 30) * 100));
+  const curCat = curBmi ? bmiCat(curBmi.bmi) : null;
+  const firstCat = firstBmi ? bmiCat(firstBmi.bmi) : null;
+
+  const m = ANTHRO_METRICS.find((x) => x.k === metric);
+  const chartData = list.filter((e) => m.get(e) != null).map((e) => ({ data: formatDateShort(e.date), v: m.get(e) }));
+
+  const eA = list.find((e) => e.id === cmpA) || list[0];
+  const eB = list.find((e) => e.id === cmpB) || list[list.length - 1];
+  const cmpRows = eA && eB ? ANTHRO_METRICS.map((mm) => ({ mm, a: lastBy(list, mm.get, eA.date), b: lastBy(list, mm.get, eB.date) })) : [];
+  const goodDown = { peso: 1, bmi: 1, ad: 1 };
+
+  return (
+    <div className="col" style={{ gap: 16 }}>
+      <div className="anthro-top">
+        <button className="btn btn-primary" onClick={() => setShowForm(!showForm)}>{showForm ? "Chiudi" : "Nuova rilevazione"}</button>
+        <button className="btn btn-primary" onClick={() => histRef.current && histRef.current.scrollIntoView({ behavior: "smooth" })}>Storico</button>
+      </div>
+      {msg && <div className="anthro-msg">{msg}</div>}
+
+      {showForm && (
+        <Section title="Nuova rilevazione">
+          <p className="hint" style={{ marginBottom: 10 }}>Compila solo ciò che hai misurato: le misure lasciate vuote mantengono l'ultima rilevazione con la sua data.</p>
+          <div className="col" style={{ gap: 10 }}>
+            <div><label className="label">Data</label><DateItalianPicker value={form.date} onChange={(d) => setForm({ ...form, date: d })} /></div>
+            <div className="anthro-grid2">
+              <div><label className="label">Peso (kg)</label><input className="input anthro-in" inputMode="decimal" placeholder={lastPeso ? "ultimo: " + fmtN(lastPeso.v) + " (" + dmShort(lastPeso.d) + ")" : ""} value={form.peso} onChange={(e) => setForm({ ...form, peso: e.target.value })} /></div>
+              {ANTHRO_MEAS.map((c) => {
+                const lv = lastBy(list, (e) => (e.m ? e.m[c.k] : null));
+                return (
+                  <div key={c.k}><label className="label">{c.n} (cm)</label><input className="input anthro-in" inputMode="decimal" placeholder={lv ? "ultimo: " + fmtN(lv.v) + " (" + dmShort(lv.d) + ")" : ""} value={form[c.k]} onChange={(e) => setForm({ ...form, [c.k]: e.target.value })} /></div>
+                );
+              })}
+            </div>
+            <div>
+              <label className="label">Livello di attività</label>
+              <select className="input" value={form.act} onChange={(e) => setForm({ ...form, act: e.target.value })}>
+                {ANTHRO_ACT.map((a) => <option key={a.k} value={a.k}>{a.n} (×{fmtN(a.f, 3).replace(/0+$/, "").replace(/,$/, "")})</option>)}
+              </select>
+            </div>
+            <button className="btn btn-primary" disabled={saving} onClick={saveEntry}><Save size={18} /> {saving ? "Salvataggio…" : "Salva rilevazione"}</button>
+          </div>
+        </Section>
+      )}
+
+      <Section title="1 · Dati personali" right={profile && !editProf ? <button className="btn btn-ghost" onClick={() => setEditProf(true)}>Modifica</button> : null}>
+        {editProf ? (
+          <div className="col" style={{ gap: 10 }}>
+            <div className="anthro-grid2">
+              <div><label className="label">Sesso</label><select className="input" value={profForm.sex} onChange={(e) => setProfForm({ ...profForm, sex: e.target.value })}><option>Uomo</option><option>Donna</option></select></div>
+              <div><label className="label">Età (anni)</label><input className="input anthro-in" inputMode="numeric" value={profForm.eta} onChange={(e) => setProfForm({ ...profForm, eta: e.target.value })} /></div>
+            </div>
+            <div><label className="label">Altezza (cm) — dato fisso</label><input className="input anthro-in" inputMode="decimal" value={profForm.h} onChange={(e) => setProfForm({ ...profForm, h: e.target.value })} /></div>
+            {profMsg && <div className="anthro-msg">{profMsg}</div>}
+            <div className="row" style={{ gap: 8 }}>
+              <button className="btn btn-primary" onClick={saveProfile}><Save size={18} /> Salva dati personali</button>
+              {profile && <button className="btn" onClick={() => { setEditProf(false); setProfMsg(""); setProfForm({ sex: profile.sex, eta: String(profile.eta), h: String(profile.h) }); }}>Annulla</button>}
+            </div>
+            <p className="hint">Le rilevazioni già salvate conservano l'età e l'altezza di quel momento.</p>
+          </div>
+        ) : (
+          <div className="anthro-grid2">
+            <div className="anthro-box"><div className="l">Sesso</div><div className="v">{profile.sex}</div></div>
+            <div className="anthro-box"><div className="l">Età</div><div className="v">{profile.eta} anni</div></div>
+            <div className="anthro-box" style={{ gridColumn: "span 2" }}><div className="l">Altezza (fissa)</div><div className="v">{fmtN(profile.h, profile.h % 1 ? 1 : 0)} cm</div></div>
+          </div>
+        )}
+      </Section>
+
+      <Section title="2 · Rilevazione attuale">
+        {list.length === 0 ? <p className="muted">Nessuna rilevazione ancora. Tocca “Nuova rilevazione”.</p> : (
+          <>
+            <div className="anthro-box" style={{ marginBottom: 8 }}>
+              <div className="l">Peso</div>
+              <div className="v">{lastPeso ? fmtN(lastPeso.v) + " kg" : "—"}</div>
+              {lastPeso && <div className={"s " + freshness(lastPeso.d).c}>{freshness(lastPeso.d).t.replace("Ultima misura", "Ultimo peso")}</div>}
+            </div>
+            <div className="anthro-grid2">
+              {ANTHRO_MEAS.map((c) => {
+                const lv = lastBy(list, (e) => (e.m ? e.m[c.k] : null));
+                const fr = lv ? freshness(lv.d) : null;
+                return (
+                  <div key={c.k} className="anthro-box">
+                    <div className="l">{c.n}</div>
+                    <div className="v">{lv ? fmtN(lv.v) + " cm" : "—"}</div>
+                    <div className={"s " + (fr ? fr.c : "s-old")}>{fr ? fr.t : "Mai misurato"}</div>
+                  </div>
+                );
+              })}
+            </div>
+            <p className="hint" style={{ marginTop: 8 }}>Le misure non aggiornate restano con la data della loro ultima rilevazione: non risultano misurate oggi.</p>
+          </>
+        )}
+      </Section>
+
+      <Section title="3 · BMI">
+        {!curBmi ? <p className="muted">Il BMI si calcola al primo peso inserito.</p> : (
+          <>
+            <div className="anthro-grid2">
+              <div className="anthro-box" style={{ borderBottomColor: curCat.c }}>
+                <div className="l">BMI attuale</div>
+                <div className="v" style={{ fontSize: 28 }}>{fmtN(curBmi.bmi, 2)}</div>
+                <span className="anthro-pill" style={{ background: curCat.c }}>{curCat.n}</span>
+                <div className="s s-old">{dmShort(curBmi.date)}</div>
+              </div>
+              <div className="anthro-box anthro-hist">
+                <div className="l">BMI storico · prima</div>
+                <div className="v" style={{ fontSize: 28, color: "#555" }}>{fmtN(firstBmi.bmi, 2)}</div>
+                <span className="anthro-pill" style={{ background: firstCat.c, opacity: 0.75 }}>{firstCat.n}</span>
+                <div className="s s-old">{dmShort(firstBmi.date)}</div>
+              </div>
+            </div>
+            {firstBmi !== curBmi && (
+              <p className="hint" style={{ marginTop: 8 }}>
+                <b>{curBmi.bmi - firstBmi.bmi < 0 ? "In miglioramento" : "In aumento"}:</b> {curBmi.bmi - firstBmi.bmi > 0 ? "+" : ""}{fmtN(curBmi.bmi - firstBmi.bmi, 2)} dal {formatDateShort(firstBmi.date)}
+                {prevBmi && <> · {curBmi.bmi - prevBmi.bmi > 0 ? "+" : ""}{fmtN(curBmi.bmi - prevBmi.bmi, 2)} rispetto alla precedente ({formatDateShort(prevBmi.date)})</>}
+              </p>
+            )}
+            <div className="anthro-scale">
+              {BMI_CATS.map((c) => <div key={c.n} style={{ width: ((Math.min(c.max, 45) - Math.max(c.min, 15)) / 30) * 100 + "%", background: c.c }} />)}
+              <div className="anthro-mk" style={{ left: pos(curBmi.bmi) + "%", top: -22 }}>▼ {fmtN(curBmi.bmi, 1)}</div>
+              {firstBmi !== curBmi && <div className="anthro-mk" style={{ left: pos(firstBmi.bmi) + "%", top: 16, color: "var(--text-dim)" }}>△ {fmtN(firstBmi.bmi, 1)}</div>}
+            </div>
+            {BMI_CATS.map((c) => (
+              <div key={c.n} className="anthro-cat" style={c === curCat ? { background: c.c, color: "#fff", fontWeight: 700 } : undefined}>
+                <span><span className="anthro-sw" style={{ background: c.c }} />{c.n}</span><span>{c.r}</span>
+              </div>
+            ))}
+            <p className="hint" style={{ marginTop: 6 }}>Pieno = BMI attuale · vuoto = BMI storico (prima rilevazione)</p>
+          </>
+        )}
+      </Section>
+
+      <Section title="4 · Calorie">
+        {!curCalc ? <p className="muted">Le calorie si calcolano al primo peso inserito.</p> : (
+          <>
+            <div className="anthro-grid2">
+              <div className="anthro-box"><div className="l">Metabolismo basale</div><div className="v">{fmtN(curCalc.calc.bmr, 0)} kcal</div></div>
+              <div className="anthro-box"><div className="l">Fabbisogno giornaliero</div><div className="v">{fmtN(curCalc.calc.tdee, 0)} kcal</div></div>
+            </div>
+            <div className="anthro-note">
+              Calcolo del <b>{formatDateShort(curCalc.date)}</b><br />
+              Peso usato: {fmtN(curCalc.calc.peso)} kg ({formatDateShort(curCalc.calc.pesoDate)}) · Età: {curCalc.calc.eta} anni · Altezza: {fmtN(curCalc.calc.h, curCalc.calc.h % 1 ? 1 : 0)} cm<br />
+              Attività: {curCalc.calc.actN} (×{fmtN(curCalc.calc.k, 3).replace(/0+$/, "").replace(/,$/, "")}) · Formula Mifflin-St Jeor
+            </div>
+            <div style={{ marginTop: 8 }}>
+              {[...calcList].reverse().map((e) => (
+                <div key={e.id} className="anthro-line">
+                  <span>{formatDateShort(e.date)}</span>
+                  <span className="hint">{fmtN(e.calc.peso)} kg · {e.calc.eta} a · ×{fmtN(e.calc.k, 3).replace(/0+$/, "").replace(/,$/, "")}</span>
+                  <b>{fmtN(e.calc.tdee, 0)} kcal</b>
+                </div>
+              ))}
+            </div>
+          </>
+        )}
+      </Section>
+
+      <div ref={histRef}>
+        <Section title="5 · Storico rilevazioni">
+          {list.length === 0 ? <p className="muted">Ancora vuoto.</p> : (
+            <div className="col" style={{ gap: 8 }}>
+              {[...list].reverse().map((e) => {
+                const taken = ANTHRO_MEAS.filter((c) => e.m && e.m[c.k] != null).map((c) => c.n + " " + fmtN(e.m[c.k])).join(" · ");
+                const bc = e.bmi != null ? bmiCat(e.bmi) : null;
+                return (
+                  <div key={e.id} className="anthro-box">
+                    <div className="row" style={{ justifyContent: "space-between", alignItems: "center" }}>
+                      <b style={{ fontSize: 15 }}>{formatDateShort(e.date)}</b>
+                      <DeleteButton small onConfirm={() => removeEntry(e.id)} />
+                    </div>
+                    <div className="anthro-line" style={{ border: "none", paddingTop: 2 }}>
+                      <span>{e.peso != null ? fmtN(e.peso) + " kg" : "—"}</span>
+                      <span>{bc ? <><span className="anthro-sw" style={{ background: bc.c }} />BMI {fmtN(e.bmi, 1)}</> : "—"}</span>
+                      <b>{e.calc ? fmtN(e.calc.tdee, 0) + " kcal" : "—"}</b>
+                    </div>
+                    <div className="s s-old">{taken ? "Misure prese: " + taken : e.peso != null ? "Solo peso: le altre misure non sono state riprese" : ""}</div>
+                    {e.calc && <div className="s s-old">Età {e.calc.eta} · {e.calc.actN} (×{fmtN(e.calc.k, 3).replace(/0+$/, "").replace(/,$/, "")})</div>}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </Section>
+      </div>
+
+      <div className="progressi-dark">
+        <div className="chart-uniform-wrap">
+          <Section title="6 · Grafici">
+            <div className="anthro-metrics">
+              {ANTHRO_METRICS.map((x) => <button key={x.k} className={"btn " + (metric === x.k ? "btn-primary" : "btn-ghost")} onClick={() => setMetric(x.k)}>{x.n}</button>)}
+            </div>
+            {chartData.length === 0 ? <p className="muted">Nessun dato per questa misura.</p> : (
+              <div className="chart-relative-wrap" style={{ height: 260 }}>
+                <ResponsiveContainer width="100%" height="100%">
+                  <LineChart data={chartData}>
+                    <CartesianGrid stroke="var(--border-c)" strokeDasharray="3 3" />
+                    <XAxis dataKey="data" stroke="var(--text-dim)" fontSize={11} />
+                    <YAxis stroke="var(--text-dim)" fontSize={11} domain={[(lo) => Math.floor(lo - 1), (hi) => Math.ceil(hi + 1)]} />
+                    <Tooltip formatter={(v) => [fmtN(v, m.dec) + (m.u ? " " + m.u : ""), m.n]} />
+                    <Line type="monotone" dataKey="v" stroke="var(--accent)" strokeWidth={2} dot={{ r: 3 }} name={m.n} />
+                  </LineChart>
+                </ResponsiveContainer>
+              </div>
+            )}
+          </Section>
+        </div>
+      </div>
+
+      <Section title="Confronto tra due date">
+        {list.length < 2 ? <p className="muted">Servono almeno due rilevazioni.</p> : (
+          <>
+            <div className="anthro-grid2" style={{ marginBottom: 8 }}>
+              <select className="input" value={eA.id} onChange={(e) => setCmpA(e.target.value)}>{list.map((e) => <option key={e.id} value={e.id}>{formatDateShort(e.date)}</option>)}</select>
+              <select className="input" value={eB.id} onChange={(e) => setCmpB(e.target.value)}>{list.map((e) => <option key={e.id} value={e.id}>{formatDateShort(e.date)}</option>)}</select>
+            </div>
+            {cmpRows.map(({ mm, a, b }) => {
+              const dl = a && b ? b.v - a.v : null;
+              const cl = dl == null || Math.abs(dl) < 0.001 ? "s-old" : goodDown[mm.k] ? (dl < 0 ? "s-ok" : "s-warn") : "s-old";
+              return (
+                <div key={mm.k} className="anthro-cmp">
+                  <span>{mm.n}</span>
+                  <span>{a ? fmtN(a.v, mm.dec) : "—"}{a && a.d !== eA.date && <small>misura del {dmShort(a.d)}</small>}</span>
+                  <span>{b ? fmtN(b.v, mm.dec) : "—"}{b && b.d !== eB.date && <small>misura del {dmShort(b.d)}</small>}</span>
+                  <b className={cl}>{dl == null ? "—" : (dl > 0 ? "+" : "") + fmtN(dl, mm.dec)}</b>
+                </div>
+              );
+            })}
+          </>
+        )}
+      </Section>
+    </div>
+  );
+}
+
 // ---------- Settimana: identica funzionalmente e nei colori all'app principale ----------
 
 function AllenamentiTab({ workouts, exercises }) {
@@ -1652,6 +2050,33 @@ export default function App() {
           text-align:center; text-align-last:center; -webkit-appearance:none; appearance:none; white-space:nowrap; overflow:hidden; text-overflow:clip;
         }
         .plan-line-top > select.plan-select:nth-of-type(2){ width:112px; }
+
+        /* Peso, Calorie e BMI */
+        .anthro-top{ display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+        .anthro-top .btn{ justify-content:center; padding:12px 6px; font-size:13px; }
+        .anthro-msg{ background:#fff; color:#000; border:1px solid rgba(0,0,0,.15); border-radius:8px; padding:8px 10px; font-size:13px; font-weight:700; }
+        .anthro-grid2{ display:grid; grid-template-columns:repeat(2, minmax(0, 1fr)); gap:8px; }
+        .anthro-box{ background:#ffffff; color:#000000; border:1px solid rgba(0,0,0,.12); border-bottom:3px solid rgba(0,0,0,.3); border-radius:8px; padding:6px 8px; min-width:0; box-sizing:border-box; }
+        .anthro-box .l{ font-size:11px; color:#444; }
+        .anthro-box .v{ font-size:20px; font-weight:700; line-height:1.2; }
+        .anthro-box .s{ font-size:11px; margin-top:2px; font-weight:700; }
+        .anthro-hist{ border:1.5px dashed rgba(0,0,0,.35); border-bottom:1.5px dashed rgba(0,0,0,.35); background:rgba(255,255,255,.55); }
+        .s-ok{ color:#1f6b3a; } .s-warn{ color:#b26a00; } .s-old{ color:#666; }
+        .anthro-pill{ display:inline-block; padding:2px 10px; border-radius:10px; font-size:12px; font-weight:700; color:#fff; margin-top:2px; }
+        .anthro-scale{ display:flex; height:14px; border-radius:7px; margin:30px 0 34px; position:relative; }
+        .anthro-scale > div:first-child{ border-radius:7px 0 0 7px; } .anthro-scale > div:nth-child(6){ border-radius:0 7px 7px 0; }
+        .anthro-mk{ position:absolute; transform:translateX(-50%); font-size:11px; font-weight:700; white-space:nowrap; color:var(--text); }
+        .anthro-cat{ display:flex; justify-content:space-between; font-size:13px; padding:5px 8px; border-radius:6px; }
+        .anthro-sw{ display:inline-block; width:10px; height:10px; border-radius:2px; margin-right:6px; }
+        .anthro-note{ font-size:12px; background:#ffffff; color:#000; border-radius:8px; padding:8px 10px; margin-top:8px; line-height:1.5; border:1px solid rgba(0,0,0,.12); }
+        .anthro-line{ display:grid; grid-template-columns:78px 1fr auto; gap:8px; align-items:center; font-size:13px; padding:6px 0; border-top:1px solid var(--border-c); }
+        .anthro-box .anthro-line{ grid-template-columns:1fr 1fr auto; }
+        .anthro-in{ background:#fff; color:#000; font-weight:700; }
+        .anthro-metrics{ display:flex; flex-wrap:wrap; gap:6px; margin-bottom:10px; }
+        .anthro-metrics .btn{ padding:6px 10px; font-size:12px; }
+        .anthro-cmp{ display:grid; grid-template-columns:82px 1fr 1fr 64px; gap:4px; font-size:13px; padding:6px 0; border-top:1px solid var(--border-c); align-items:center; }
+        .anthro-cmp small{ display:block; font-size:11px; color:var(--text-dim); }
+        .anthro-cmp b{ text-align:right; }
       `}</style>
 
       <div className="gt-header">
@@ -1665,6 +2090,7 @@ export default function App() {
         <div className={"gt-nav-item" + (tab === "settimana" ? " active" : "")} onClick={() => selectTab("settimana")}>Settimana</div>
         <div className={"gt-nav-item" + (tab === "serie" ? " active" : "")} onClick={() => selectTab("serie")}>Serie Settimanali</div>
         <div className={"gt-nav-item" + (tab === "forza" ? " active" : "")} onClick={() => selectTab("forza")}>Analisi della Forza</div>
+        <div className={"gt-nav-item" + (tab === "peso" ? " active" : "")} onClick={() => selectTab("peso")}>Peso, Calorie e BMI</div>
       </div>
 
       <div ref={mainRef} className={"gt-main" + (tab === "settimana" ? " gt-main-settimana" : "")}>
@@ -1680,6 +2106,7 @@ export default function App() {
           {tab === "settimana" && <AllenamentiTab workouts={workouts} exercises={exercises} />}
           {tab === "serie" && <SerieSettimanaliTab workouts={workouts} exercises={exercises} />}
           {tab === "forza" && <AnalisiForzaTab workouts={workouts} exercises={exercises} />}
+          {tab === "peso" && <AntropometriaTab />}
         </div>
       </div>
     </div>

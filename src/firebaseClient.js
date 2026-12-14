@@ -138,3 +138,68 @@ export async function deletePlanBlock(id) {
     return false;
   }
 }
+
+// ---------- Peso, Calorie e BMI (cartella antropometrica) ----------
+// Ogni rilevazione è un documento a sé in app_config, id "anthro_<id>": non
+// viene mai sovrascritta e le regole di sicurezza esistenti bastano.
+// Il profilo (sesso, età, altezza) è un documento a parte: id "anthroprofile"
+// (volutamente fuori dall'intervallo "anthro_" usato per leggere le rilevazioni).
+const ANTHRO_PREFIX = "anthro_";
+const ANTHRO_PROFILE_DOC = "anthroprofile";
+
+// Ritorna la lista delle rilevazioni, oppure null se la lettura fallisce.
+export async function loadAnthroEntries() {
+  try {
+    const q = query(
+      collection(db, "app_config"),
+      where(documentId(), ">=", ANTHRO_PREFIX),
+      where(documentId(), "<", "anthro`")
+    );
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => d.data());
+  } catch (error) {
+    console.error("Errore nel caricamento delle rilevazioni:", error.message);
+    return null;
+  }
+}
+
+export async function saveAnthroEntry(entry) {
+  try {
+    await setDoc(doc(db, "app_config", ANTHRO_PREFIX + entry.id), entry);
+    return true;
+  } catch (error) {
+    console.error("Errore nel salvataggio della rilevazione:", error.message);
+    return false;
+  }
+}
+
+export async function deleteAnthroEntry(id) {
+  try {
+    await deleteDoc(doc(db, "app_config", ANTHRO_PREFIX + id));
+    return true;
+  } catch (error) {
+    console.error("Errore nella cancellazione della rilevazione:", error.message);
+    return false;
+  }
+}
+
+// Ritorna il profilo ({} se non esiste ancora), oppure null se la lettura fallisce.
+export async function loadAnthroProfile() {
+  try {
+    const snap = await getDoc(doc(db, "app_config", ANTHRO_PROFILE_DOC));
+    return snap.exists() ? snap.data() : {};
+  } catch (error) {
+    console.error("Errore nel caricamento del profilo:", error.message);
+    return null;
+  }
+}
+
+export async function saveAnthroProfile(profile) {
+  try {
+    await setDoc(doc(db, "app_config", ANTHRO_PROFILE_DOC), profile);
+    return true;
+  } catch (error) {
+    console.error("Errore nel salvataggio del profilo:", error.message);
+    return false;
+  }
+}
