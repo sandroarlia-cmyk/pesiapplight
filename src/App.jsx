@@ -1100,11 +1100,11 @@ function AnalisiForzaTab({ workouts, exercises }) {
 // sovrascritta. Ogni rilevazione conserva i valori usati per BMI e calorie.
 
 const ANTHRO_ACT = [
-  { k: "sed", f: 1.2, n: "Sedentario" },
-  { k: "lei", f: 1.375, n: "Leggermente attivo" },
-  { k: "mod", f: 1.55, n: "Moderatamente attivo" },
-  { k: "mol", f: 1.725, n: "Molto attivo" },
-  { k: "est", f: 1.9, n: "Estremamente attivo" },
+  { k: "sed", f: 1.2, n: "Sedentario", d: "Poco o nessun esercizio, lavoro da seduto" },
+  { k: "lei", f: 1.375, n: "Leggermente attivo", d: "Allenamento leggero 1–3 volte a settimana" },
+  { k: "mod", f: 1.55, n: "Moderatamente attivo", d: "Allenamento 3–5 volte a settimana" },
+  { k: "mol", f: 1.725, n: "Molto attivo", d: "Allenamento intenso 6–7 volte a settimana" },
+  { k: "est", f: 1.9, n: "Estremamente attivo", d: "Lavoro fisico pesante e allenamenti quotidiani" },
 ];
 const ANTHRO_MEAS = [
   { k: "ad", n: "Addome" },
@@ -1182,6 +1182,7 @@ function AntropometriaTab() {
     } else {
       setEditProf(true);
     }
+    if (list.length === 0) setShowForm(true);
     setStatus("ok");
   }
   useEffect(() => { load(); }, []);
@@ -1259,6 +1260,23 @@ function AntropometriaTab() {
     return { t: "Ultima misura " + dmShort(d) + " · " + age + " gg fa", c: age <= 35 ? "s-ok" : age <= 70 ? "s-warn" : "s-old" };
   }
   const pos = (x) => Math.max(1, Math.min(99, ((x - 15) / 30) * 100));
+  const typedPeso = parseNum(form.peso);
+  const livePeso = typedPeso != null && !Number.isNaN(typedPeso) && typedPeso >= 20 && typedPeso <= 400 ? typedPeso : lastPeso ? lastPeso.v : null;
+  const liveAct = ANTHRO_ACT.find((a) => a.k === form.act) || ANTHRO_ACT[2];
+  let live = null;
+  if (profile && livePeso != null) {
+    const bmiV = livePeso / Math.pow(profile.h / 100, 2);
+    const bmrV = 10 * livePeso + 6.25 * profile.h - 5 * profile.eta + (profile.sex === "Donna" ? -161 : 5);
+    const tdeeV = bmrV * liveAct.f;
+    const goals = [
+      { n: "Dimagrire deciso", p: -0.2 },
+      { n: "Dimagrire graduale", p: -0.1 },
+      { n: "Mantenere il peso", p: 0 },
+      { n: "Aumentare graduale", p: 0.1 },
+      { n: "Aumentare deciso", p: 0.2 },
+    ].map((g) => { const kcal = tdeeV * (1 + g.p); return { ...g, kcal, kgw: ((kcal - tdeeV) * 7) / 7700, low: kcal < bmrV }; });
+    live = { bmi: bmiV, cat: bmiCat(bmiV), bmr: bmrV, tdee: tdeeV, goals };
+  }
   const curCat = curBmi ? bmiCat(curBmi.bmi) : null;
   const firstCat = firstBmi ? bmiCat(firstBmi.bmi) : null;
 
@@ -1323,6 +1341,46 @@ function AntropometriaTab() {
             <div className="anthro-box"><div className="l">Sesso</div><div className="v">{profile.sex}</div></div>
             <div className="anthro-box"><div className="l">Età</div><div className="v">{profile.eta} anni</div></div>
             <div className="anthro-box" style={{ gridColumn: "span 2" }}><div className="l">Altezza (fissa)</div><div className="v">{fmtN(profile.h, profile.h % 1 ? 1 : 0)} cm</div></div>
+          </div>
+        )}
+      </Section>
+
+      <Section title="Calcolo BMI e calorie">
+        {!profile ? <p className="muted">Salva prima sesso, età e altezza nei dati personali.</p> : (
+          <div className="col" style={{ gap: 10 }}>
+            <div className="anthro-grid2">
+              <div><label className="label">Peso (kg)</label><input className="input anthro-in" inputMode="decimal" placeholder={lastPeso ? "ultimo: " + fmtN(lastPeso.v) : "es. 80,5"} value={form.peso} onChange={(e) => setForm({ ...form, peso: e.target.value })} /></div>
+              <div><label className="label">Attività</label>
+                <select className="input" value={form.act} onChange={(e) => setForm({ ...form, act: e.target.value })}>
+                  {ANTHRO_ACT.map((a) => <option key={a.k} value={a.k}>{a.n}</option>)}
+                </select>
+              </div>
+            </div>
+            <p className="hint">{liveAct.n} (×{fmtN(liveAct.f, 3).replace(/0+$/, "").replace(/,$/, "")}): {liveAct.d}.</p>
+            {!live ? <p className="muted">Inserisci il peso per vedere BMI e calorie.</p> : (
+              <>
+                <div className="anthro-grid2">
+                  <div className="anthro-box" style={{ borderBottomColor: live.cat.c }}>
+                    <div className="l">BMI</div>
+                    <div className="v" style={{ fontSize: 28 }}>{fmtN(live.bmi, 2)}</div>
+                    <span className="anthro-pill" style={{ background: live.cat.c }}>{live.cat.n}</span>
+                  </div>
+                  <div className="anthro-box">
+                    <div className="l">Fabbisogno giornaliero</div>
+                    <div className="v" style={{ fontSize: 28 }}>{fmtN(live.tdee, 0)}</div>
+                    <div className="s s-old">kcal · basale {fmtN(live.bmr, 0)}</div>
+                  </div>
+                </div>
+                <div className="anthro-sub">Quante calorie al giorno per il tuo obiettivo</div>
+                {live.goals.map((g) => (
+                  <div key={g.n} className="anthro-goal" style={g.p === 0 ? { borderBottomColor: "#639922" } : undefined}>
+                    <div><b>{g.n}</b><div className="s s-old">{g.p === 0 ? "pari al fabbisogno" : (g.p > 0 ? "+" : "") + Math.round(g.p * 100) + "%"} · {g.p === 0 ? "peso stabile" : "≈ " + (g.kgw > 0 ? "+" : "") + fmtN(g.kgw, 2) + " kg/sett"}</div>{g.low && <div className="s s-warn">sotto il metabolismo basale: sconsigliato</div>}</div>
+                    <b style={{ fontSize: 18 }}>{fmtN(g.kcal, 0)} kcal</b>
+                  </div>
+                ))}
+                <p className="hint">Stime con la formula Mifflin-St Jeor: indicative, da adattare in base ai risultati reali. Per salvare questo peso nello storico usa “Nuova rilevazione”.</p>
+              </>
+            )}
           </div>
         )}
       </Section>
@@ -2068,6 +2126,8 @@ export default function App() {
         .anthro-mk{ position:absolute; transform:translateX(-50%); font-size:11px; font-weight:700; white-space:nowrap; color:var(--text); }
         .anthro-cat{ display:flex; justify-content:space-between; font-size:13px; padding:5px 8px; border-radius:6px; }
         .anthro-sw{ display:inline-block; width:10px; height:10px; border-radius:2px; margin-right:6px; }
+        .anthro-sub{ font-size:12px; font-weight:700; text-transform:uppercase; color:var(--text-dim); margin-top:4px; }
+        .anthro-goal{ display:flex; justify-content:space-between; align-items:center; gap:8px; background:#fff; color:#000; border:1px solid rgba(0,0,0,.12); border-bottom:3px solid rgba(0,0,0,.3); border-radius:8px; padding:6px 10px; font-size:14px; }
         .anthro-note{ font-size:12px; background:#ffffff; color:#000; border-radius:8px; padding:8px 10px; margin-top:8px; line-height:1.5; border:1px solid rgba(0,0,0,.12); }
         .anthro-line{ display:grid; grid-template-columns:78px 1fr auto; gap:8px; align-items:center; font-size:13px; padding:6px 0; border-top:1px solid var(--border-c); }
         .anthro-box .anthro-line{ grid-template-columns:1fr 1fr auto; }
